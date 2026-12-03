@@ -39,6 +39,11 @@
     clipboard: '<path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1" ry="1"/>',
     check: '<polyline points="20 6 9 17 4 12"/>',
     eye: '<path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/>',
+    list: '<line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/>',
+    cards: '<rect x="2" y="7" width="15" height="13" rx="2"/><path d="M7 7V5a2 2 0 0 1 2-2h11a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-3"/>',
+    arrowUp: '<line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/>',
+    close: '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>',
+    shuffle: '<polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/><line x1="4" y1="4" x2="9" y2="9"/>',
   };
   const icon = (n) => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true">${ICON[n] || ''}</svg>`;
 
@@ -533,6 +538,10 @@
     routeChanged(r);
   }
   function routeChanged(next) {
+    flushReading(); // remember the spot in the note we are leaving, before the screen changes
+    if (READ.resumeToast) { READ.resumeToast = false; $('#toast').hidden = true; }
+    READ.ready = false; READ.noteId = null;
+    closeFind();
     S.route = next || parseHash();
     if (S.route.kind !== 'home' && !node(S.route.id)) S.route = { kind: 'home', id: null };
     S.drawer = false;
@@ -540,10 +549,279 @@
     S.nextEdit = null;
     if (S.route.id) { for (const a of pathOf(S.route.id)) S.expanded.add(a.id); saveExpanded(); }
     renderAll();
-    $('#scroll').scrollTop = 0;
+    jump(0);
+    beginRestore(); // reopens a note at the spot where you stopped (does nothing for notes you have not read yet)
   }
   window.addEventListener('hashchange', () => { const r = parseHash(); if (r.kind !== S.route.kind || r.id !== S.route.id) routeChanged(r); });
   const saveExpanded = () => { try { localStorage.setItem('nb-expanded', JSON.stringify([...S.expanded])); } catch { /* ignore */ } };
+
+  // ------------------------------------------------------------------ remembering where you stopped reading
+  // Kept in localStorage on THIS device, apart from the notes, so just reading a note never changes its
+  // "recently edited" time and never triggers a sync. An entry says which block of the note was at the top of
+  // the screen (and how far into it), so the spot still works after a change of text size or screen width.
+  const READ_KEY = 'nb-reading';
+  const READ_MIN = 0.03; // above the very top…
+  const READ_MAX = 0.96; // …and short of the very end counts as "midway"
+  const READ = { map: {}, noteId: null, ready: false, token: 0, pending: null, applied: false, prog: false, hyd: null, raf: 0, recT: null, saveT: null, settleT: null };
+  try { READ.map = JSON.parse(localStorage.getItem(READ_KEY) || '{}') || {}; } catch { READ.map = {}; }
+  const frames = (n) => new Promise((res) => { const go1 = () => (n-- > 0 ? requestAnimationFrame(go1) : res()); go1(); });
+  const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+
+  function saveReadMap() {
+    clearTimeout(READ.saveT); READ.saveT = null;
+    try {
+      if (Object.keys(S.doc.nodes).length) for (const id of Object.keys(READ.map)) if (!node(id)) delete READ.map[id]; // notes that no longer exist
+      const keep = Object.entries(READ.map).sort((a, b) => (b[1].t || 0) - (a[1].t || 0)).slice(0, 300);
+      READ.map = Object.fromEntries(keep);
+      localStorage.setItem(READ_KEY, JSON.stringify(READ.map));
+    } catch { /* storage unavailable: reading position is a convenience, never essential */ }
+  }
+  const scheduleReadSave = () => { clearTimeout(READ.saveT); READ.saveT = setTimeout(saveReadMap, 500); };
+
+  // Instant scroll (the page has smooth scrolling on, which would animate and fire a stream of scroll events).
+  function jump(y) {
+    const sc = $('#scroll');
+    if (!sc) return;
+    READ.prog = true;
+    sc.style.scrollBehavior = 'auto';
+    sc.scrollTop = y;
+    sc.style.scrollBehavior = '';
+    frames(2).then(() => { READ.prog = false; });
+  }
+  function scrollToEl(el, offset = 16) {
+    const sc = $('#scroll');
+    if (!sc || !el) return;
+    const y = el.getBoundingClientRect().top - (sc.getBoundingClientRect().top - sc.scrollTop) - offset;
+    sc.scrollTo({ top: Math.max(0, y), behavior: 'smooth' });
+  }
+
+  // Where the reader is, in the open note (read mode only). span = how far the page can scroll, counted to the end of the text.
+  function readMetrics() {
+    const sc = $('#scroll');
+    const md = $('#md');
+    if (!sc || !md || S.route.kind !== 'note' || S.edit !== 'read') return null;
+    const base = sc.getBoundingClientRect().top - sc.scrollTop;
+    const end = md.getBoundingClientRect().bottom - base;
+    const span = Math.max(0, Math.min(sc.scrollHeight, end + 48) - sc.clientHeight);
+    return { sc, md, base, span, st: sc.scrollTop };
+  }
+  function anchorNow() {
+    const m = readMetrics();
+    if (!m || m.span < 60) return null; // the whole note fits on screen: nothing to remember
+    const els = m.md.children;
+    if (!els.length) return null;
+    const line = m.st + 8;
+    let idx = els.length - 1;
+    let o = 1;
+    for (let k = 0; k < els.length; k++) {
+      const r = els[k].getBoundingClientRect();
+      if (r.bottom - m.base > line) { idx = k; o = r.height > 0 ? Math.min(1, Math.max(0, (line - (r.top - m.base)) / r.height)) : 0; break; }
+    }
+    return { i: idx, o: Math.round(o * 1000) / 1000, p: Math.round(Math.min(1, m.st / m.span) * 1000) / 1000, c: els.length };
+  }
+  function applyAnchor(rec) {
+    const m = readMetrics();
+    if (!m) return;
+    const els = m.md.children;
+    let y;
+    if (els.length === rec.c && els[rec.i]) { const r = els[rec.i].getBoundingClientRect(); y = (r.top - m.base) + rec.o * r.height - 8; }
+    else y = rec.p * m.span; // the note was edited since: fall back to "that far down"
+    jump(Math.max(0, Math.min(y, m.sc.scrollHeight - m.sc.clientHeight)));
+  }
+  function recordReading() {
+    if (!READ.ready || !READ.noteId) return;
+    const n = node(READ.noteId);
+    const a = anchorNow();
+    if (!n || !a) return;
+    if (a.p < READ_MIN || a.p > READ_MAX) delete READ.map[n.id]; // back at the top, or finished: nothing to continue
+    else READ.map[n.id] = { i: a.i, o: a.o, p: a.p, c: a.c, t: now() };
+    scheduleReadSave();
+  }
+  function flushReading() { clearTimeout(READ.recT); recordReading(); saveReadMap(); }
+
+  // Pictures above the spot decide where the spot is, so wait for them (and the fonts) before jumping.
+  async function waitForLayout(upto) {
+    await Promise.race([READ.hyd || Promise.resolve(), sleep(2500)]).catch(() => {});
+    const md = $('#md');
+    if (!md) return;
+    const imgs = [...md.children].slice(0, upto + 1).flatMap((el) => [...el.querySelectorAll('img')]);
+    imgs.forEach((img) => { if (img.loading === 'lazy') img.loading = 'eager'; }); // lazy pictures above the spot would never load
+    const waits = imgs.filter((img) => img.getAttribute('src') && !img.complete).map((img) => new Promise((res) => {
+      img.addEventListener('load', res, { once: true });
+      img.addEventListener('error', res, { once: true });
+    }));
+    const fonts = document.fonts && document.fonts.ready ? document.fonts.ready : Promise.resolve();
+    await Promise.race([Promise.all([...waits, fonts]), sleep(3500)]);
+  }
+  function abortRestore() {
+    READ.token++; READ.pending = null; READ.applied = false;
+    clearTimeout(READ.settleT);
+    READ.ready = true;
+  }
+  async function beginRestore(opts = {}) {
+    const my = ++READ.token;
+    READ.ready = false; READ.pending = null; READ.applied = false;
+    clearTimeout(READ.settleT);
+    const n = READ.noteId ? node(READ.noteId) : null;
+    const rec = opts.rec || (n ? READ.map[n.id] : null);
+    if (!n || !rec) { await frames(2); if (my === READ.token) READ.ready = true; return; }
+    READ.pending = rec;
+    const total = ($('#md') || { children: [] }).children.length;
+    await waitForLayout(total === rec.c ? rec.i : Math.round(rec.p * total) + 1);
+    if (my !== READ.token || !READ.pending) return; // you scrolled yourself, or opened something else
+    snapBlocks();
+    applyAnchor(rec);
+    READ.applied = true;
+    if (!opts.quiet && rec.p >= 0.05) { toast('Picked up where you left off', 'Start from top', () => jump(0)); READ.resumeToast = true; }
+    READ.settleT = setTimeout(() => { READ.pending = null; READ.applied = false; }, 2500); // late pictures may still nudge the page
+    await frames(2);
+    if (my === READ.token) READ.ready = true;
+  }
+
+  function readingList() {
+    return Object.entries(READ.map)
+      .map(([id, rec]) => ({ n: node(id), rec }))
+      .filter((x) => x.n && x.n.type === 'note' && x.rec.p >= READ_MIN && x.rec.p <= READ_MAX)
+      .sort((a, b) => b.rec.t - a.rec.t).slice(0, 4);
+  }
+  function readItem(n, rec) {
+    const p = pathOf(n.id).map((x) => x.title || 'Untitled').join(' › ');
+    const pct = Math.round(rec.p * 100);
+    return `<div class="item note read" data-go="note:${n.id}"><span class="ico">${icon('book')}</span><div class="grow"><div class="t">${esc(n.title || 'Untitled note')}</div><div class="rbar"><i style="width:${pct}%"></i></div><div class="s">${pct}% read · ${esc(p)}${p ? ' · ' : ''}${ago(rec.t)}</div></div><button class="dismiss" data-act="dropRead" data-id="${n.id}" aria-label="Remove from Continue reading" title="Remove">${icon('close')}</button></div>`;
+  }
+
+  // progress line, back-to-top button
+  function updateReadUI() {
+    const bar = $('#readbar');
+    const top = $('#toTop');
+    const m = readMetrics();
+    const show = !!m && m.span > 120;
+    bar.hidden = !show;
+    if (show) bar.firstElementChild.style.width = (Math.min(1, m.st / m.span) * 100).toFixed(1) + '%';
+    top.hidden = !(m && m.span > 120 && m.st > Math.max(500, m.sc.clientHeight * 0.8));
+  }
+  $('#scroll').addEventListener('scroll', () => {
+    if (!READ.raf) READ.raf = requestAnimationFrame(() => { READ.raf = 0; updateReadUI(); });
+    if (READ.ready && READ.noteId) { clearTimeout(READ.recT); READ.recT = setTimeout(recordReading, 350); }
+  }, { passive: true });
+  // Only real input counts as "the reader took over" (the browser also fires scroll events by itself when the page is redrawn).
+  ['wheel', 'touchmove'].forEach((ev) => $('#scroll').addEventListener(ev, () => { if (READ.pending) abortRestore(); }, { passive: true }));
+  $('#scroll').addEventListener('pointerdown', (e) => { if (READ.pending && e.target.id === 'scroll') abortRestore(); }); // dragging the scroll bar
+  document.addEventListener('keydown', (e) => { if (READ.pending && /^(Arrow|Page|Home$|End$| $)/.test(e.key)) abortRestore(); }, true);
+  $('#toTop').innerHTML = icon('arrowUp');
+  $('#toTop').addEventListener('click', () => $('#scroll').scrollTo({ top: 0, behavior: 'smooth' }));
+
+  // ------------------------------------------------------------------ reading tools: contents, find in note
+  const headingEls = () => { const md = $('#md'); return md ? [...md.querySelectorAll(':scope > h1, :scope > h2, :scope > h3, :scope > h4')] : []; };
+  function fillReadTools() {
+    const el = $('#rtools');
+    if (!el) return;
+    const n = node(S.route.id);
+    const nc = n ? cardsOf(n).length : 0;
+    el.innerHTML = `<button class="chip" data-act="find">${icon('search')} Find</button>` +
+      (headingEls().length >= 2 ? `<button class="chip" data-act="toc">${icon('list')} Contents</button>` : '') +
+      (nc ? `<button class="chip" data-act="cards" data-scope="note" data-id="${n.id}">${icon('cards')} Flashcards · ${nc}</button>` : '');
+  }
+  function tocDialog() {
+    const hs = headingEls();
+    if (!hs.length) { toast('This note has no headings yet'); return; }
+    const lv = hs.map((h) => +h.tagName[1]);
+    const min = Math.min(...lv);
+    const m = readMetrics();
+    let here = -1;
+    if (m) hs.forEach((h, i) => { if (h.getBoundingClientRect().top - m.base <= m.st + 80) here = i; });
+    openModal(`<h3>Contents</h3><div class="toc">${hs.map((h, i) => `<button data-h="${i}" class="${i === here ? 'here' : ''}" style="--lv:${lv[i] - min}">${esc(h.textContent.trim() || 'Untitled')}</button>`).join('')}</div><div class="actions"><button class="btn" data-m="close">Close</button></div>`, {
+      onMount: (el) => {
+        el.addEventListener('click', (ev) => {
+          const b = ev.target.closest('[data-h]');
+          if (b) { const target = headingEls()[+b.dataset.h]; closeModal(); scrollToEl(target, 16); }
+          else if (ev.target.closest('[data-m]')) closeModal();
+        });
+        const cur = el.querySelector('.here');
+        if (cur) cur.scrollIntoView({ block: 'center' });
+      },
+    });
+  }
+
+  const FIND = { open: false, q: '', hits: [], cur: -1, t: null };
+  function clearFindMarks() {
+    const md = $('#md');
+    if (md) md.querySelectorAll('mark.nbfind').forEach((mk) => { const p = mk.parentNode; p.replaceChild(document.createTextNode(mk.textContent), mk); p.normalize(); });
+    FIND.hits = []; FIND.cur = -1;
+  }
+  function findCount() {
+    const c = $('#fcount');
+    if (c) c.textContent = !FIND.q.trim() ? '' : FIND.hits.length ? (FIND.cur + 1) + ' / ' + FIND.hits.length : 'No match';
+  }
+  function showHit(i, scroll = true) {
+    if (!FIND.hits.length) { findCount(); return; }
+    if (FIND.cur >= 0 && FIND.hits[FIND.cur]) FIND.hits[FIND.cur].classList.remove('cur');
+    FIND.cur = (i + FIND.hits.length) % FIND.hits.length;
+    const h = FIND.hits[FIND.cur];
+    h.classList.add('cur');
+    if (scroll) { const sc = $('#scroll'); scrollToEl(h, sc ? sc.clientHeight * 0.33 : 120); }
+    findCount();
+  }
+  function runFind(q) {
+    clearFindMarks();
+    FIND.q = q;
+    const md = $('#md');
+    const term = q.trim();
+    if (!md || !term) { findCount(); return; }
+    const re = new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
+    const walker = document.createTreeWalker(md, NodeFilter.SHOW_TEXT);
+    const nodes = [];
+    while (walker.nextNode()) { if (walker.currentNode.nodeValue.trim()) nodes.push(walker.currentNode); }
+    for (const tn of nodes) {
+      const text = tn.nodeValue;
+      re.lastIndex = 0;
+      let m; let last = 0; let any = false;
+      const frag = document.createDocumentFragment();
+      while ((m = re.exec(text)) && FIND.hits.length < 2000) {
+        any = true;
+        if (m.index > last) frag.append(text.slice(last, m.index));
+        const mk = document.createElement('mark');
+        mk.className = 'nbfind';
+        mk.textContent = m[0];
+        frag.append(mk);
+        FIND.hits.push(mk);
+        last = m.index + m[0].length;
+      }
+      if (any) { if (last < text.length) frag.append(text.slice(last)); tn.parentNode.replaceChild(frag, tn); }
+    }
+    // start from the first match at or below where you are reading
+    const mm = readMetrics();
+    let start = 0;
+    if (mm) { const k = FIND.hits.findIndex((h) => h.getBoundingClientRect().top - mm.base >= mm.st); start = k < 0 ? 0 : k; }
+    if (FIND.hits.length) showHit(start); else findCount();
+  }
+  function openFind() {
+    if (S.route.kind !== 'note' || S.edit !== 'read' || !$('#md')) return;
+    const bar = $('#findbar');
+    FIND.open = true;
+    bar.hidden = false;
+    bar.innerHTML = `<input type="search" id="fq" placeholder="Find in this note…" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" aria-label="Find in this note"><span id="fcount" class="fcount" aria-live="polite"></span><button class="iconbtn" data-act="findPrev" aria-label="Previous match">${icon('up')}</button><button class="iconbtn" data-act="findNext" aria-label="Next match">${icon('down')}</button><button class="iconbtn" data-act="findClose" aria-label="Close find">${icon('close')}</button>`;
+    const q = $('#fq');
+    q.value = FIND.q;
+    q.focus(); q.select();
+    if (FIND.q) runFind(FIND.q);
+  }
+  function closeFind() {
+    if (!FIND.open) return;
+    FIND.open = false;
+    clearTimeout(FIND.t);
+    clearFindMarks();
+    const bar = $('#findbar');
+    bar.hidden = true; bar.innerHTML = '';
+  }
+  $('#findbar').addEventListener('input', (e) => { if (e.target.id === 'fq') { clearTimeout(FIND.t); FIND.t = setTimeout(() => runFind(e.target.value), 120); } });
+  $('#findbar').addEventListener('keydown', (e) => {
+    if (e.target.id !== 'fq') return;
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      if (FIND.q !== e.target.value) { clearTimeout(FIND.t); runFind(e.target.value); } else showHit(FIND.cur + (e.shiftKey ? -1 : 1));
+    }
+  });
 
   // ------------------------------------------------------------------ rendering: binder
   function buildBinder() {
@@ -635,6 +913,8 @@
     const roots = kids(null);
     const courses = roots.filter((n) => n.type === 'folder');
     const loose = roots.filter((n) => n.type === 'note');
+    const reading = readingList();
+    const deck = deckStats({ kind: 'all' });
     const recent = liveNodes().filter((n) => n.type === 'note').sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 5);
     const starred = liveNodes().filter((n) => n.type === 'note' && n.starred).sort((a, b) => b.updatedAt - a.updatedAt);
     const h = new Date().getHours();
@@ -643,7 +923,9 @@
       <div class="hello">Good ${part}${me() ? ', ' + esc(firstName(me())) : ''}!</div>
       <p class="sub">${liveNodes().filter((n) => n.type === 'note').length} notes in your notebook. Pick up where you left off.</p>
       <button class="ai-card" data-act="study"><span class="ai-ico">${icon('spark')}</span><span class="ai-txt"><b>Study with AI</b><small>Copy a ready-made prompt for your AI chat, then paste its summary back here as a note.</small></span>${icon('chev')}</button>
-      ${recent.length ? `<div class="h-sec">Continue <small>recently edited</small></div><div class="list">${recent.map((n) => noteItem(n, true)).join('')}</div>` : ''}
+      ${deck.cards ? `<button class="ai-card alt" data-act="cards" data-scope="all"><span class="ai-ico">${icon('cards')}</span><span class="ai-txt"><b>Revise with flashcards</b><small>${plural(deck.cards, 'card')} from ${plural(deck.notes, 'note')}, built from your KEY and DEF boxes.</small></span>${icon('chev')}</button>` : ''}
+      ${reading.length ? `<div class="h-sec">Continue reading <small>where you stopped</small></div><div class="list">${reading.map((x) => readItem(x.n, x.rec)).join('')}</div>` : ''}
+      ${recent.length ? `<div class="h-sec">Recently edited</div><div class="list">${recent.map((n) => noteItem(n, true)).join('')}</div>` : ''}
       ${starred.length ? `<div class="h-sec">${icon('star')} Marked for review</div><div class="list">${starred.map((n) => noteItem(n, true)).join('')}</div>` : ''}
       <div class="h-sec">Courses</div>
       <div class="covers">
@@ -658,6 +940,7 @@
     const ch = kids(f.id);
     const subs = ch.filter((k) => k.type === 'folder');
     const notes = ch.filter((k) => k.type === 'note');
+    const deck = deckStats({ kind: 'folder', id: f.id });
     return `${banner()}<div class="page">
       <textarea class="title-input" id="ftitle" rows="1" placeholder="Folder name" style="color:${colorOf(f)}">${esc(f.title)}</textarea>
       <p class="sub">${countNotes(f.id)} notes inside</p>
@@ -666,6 +949,7 @@
         <button class="btn" data-act="newFolder" data-parent="${f.id}">${icon('folder')} New topic</button>
         <button class="btn" data-act="chatNew" data-parent="${f.id}">${icon('chat')} Add conversation</button>
         <button class="btn" data-act="study" data-parent="${f.id}">${icon('spark')} Study with AI</button>
+        ${deck.cards ? `<button class="btn" data-act="cards" data-scope="folder" data-id="${f.id}">${icon('cards')} Flashcards · ${deck.cards}</button>` : ''}
       </div>
       ${subs.length ? `<div class="h-sec">Topics</div><div class="list">${subs.map(folderItem).join('')}</div>` : ''}
       ${notes.length ? `<div class="h-sec">Notes</div><div class="list">${notes.map((n) => noteItem(n, false)).join('')}</div>` : ''}
@@ -710,6 +994,7 @@
           <span id="wc">${words(n.body)} words${authored ? '' : ' · ' + ago(n.updatedAt)}</span>
         </div>
         <div class="byline" id="byline" ${authored ? '' : 'hidden'}>${bylineHtml(n)}</div>
+        ${edit === 'read' && n.body.trim() ? '<div class="rtools" id="rtools"></div>' : ''}
         ${body}
       </article>`;
   }
@@ -718,6 +1003,8 @@
     const v = $('#view');
     const r = S.route;
     const n = r.kind !== 'home' ? node(r.id) : null;
+    // redrawing the note you are reading (a sync, a theme change…) must not lose your place
+    const keep = READ.ready && READ.noteId && r.kind === 'note' && n && READ.noteId === n.id && S.edit === 'read' && $('#md') ? anchorNow() : null;
     if (r.kind === 'note' && n) v.innerHTML = noteView(n);
     else if (r.kind === 'folder' && n) v.innerHTML = folderView(n);
     else v.innerHTML = homeView();
@@ -741,6 +1028,11 @@
       S.focusEditor = false;
       afterMdRender();
     }
+    READ.noteId = r.kind === 'note' && n && S.edit === 'read' ? n.id : null;
+    fillReadTools();
+    if (FIND.open) { if (READ.noteId && $('#md')) runFind(FIND.q); else closeFind(); }
+    if (keep) beginRestore({ rec: keep, quiet: true });
+    updateReadUI();
   }
   // Titles can be long: let them wrap, in whole 64px steps so the ruled lines below still line up.
   function fitTitle(el) {
@@ -772,7 +1064,7 @@
   function afterMdRender() {
     const md = $('#md');
     if (!md) return;
-    hydrateImages(md).then(() => snapBlocks());
+    READ.hyd = hydrateImages(md).then(() => snapBlocks());
     snapBlocks();
   }
   // Round the height of cards (tables, chats, pictures…) up to whole ruled lines so the text after them stays on the lines.
@@ -789,7 +1081,12 @@
   }
   let snapT = null;
   window.addEventListener('resize', () => { clearTimeout(snapT); snapT = setTimeout(snapBlocks, 120); });
-  document.addEventListener('load', (e) => { if (e.target.tagName === 'IMG') { clearTimeout(snapT); snapT = setTimeout(snapBlocks, 60); } }, true);
+  document.addEventListener('load', (e) => {
+    if (e.target.tagName !== 'IMG') return;
+    clearTimeout(snapT); snapT = setTimeout(snapBlocks, 60);
+    // a picture above the remembered spot finished loading late: keep the spot in place
+    if (READ.pending && READ.applied && e.target.closest && e.target.closest('#md')) { snapBlocks(); applyAnchor(READ.pending); }
+  }, true);
   document.addEventListener('error', (e) => {
     const img = e.target;
     if (img.tagName !== 'IMG' || !img.dataset.img || img.dataset.tried) return;
@@ -972,9 +1269,17 @@
       items.push({ label: 'New note here', icon: 'plus', fn: () => newNote(n.id) });
       items.push({ label: 'New topic (folder) here', icon: 'folder', fn: () => newFolder(n.id) });
       items.push({ label: 'Add a conversation here', icon: 'chat', fn: () => chatDialog({ mode: 'new', parent: n.id }) });
+      const dk = deckStats({ kind: 'folder', id: n.id });
+      if (dk.cards) items.push({ label: `Flashcards from this folder (${dk.cards})`, icon: 'cards', fn: () => flashcardsDialog({ kind: 'folder', id: n.id }) });
       items.push({ hr: true });
     } else {
       items.push({ label: n.starred ? 'Remove review mark' : 'Mark for review', icon: 'star', fn: () => toggleStar(n.id) });
+      const nc = cardsOf(n).length;
+      if (nc) items.push({ label: `Flashcards from this note (${nc})`, icon: 'cards', fn: () => flashcardsDialog({ kind: 'note', id: n.id }) });
+      if (S.route.kind === 'note' && S.route.id === n.id && S.edit === 'read' && $('#md')) {
+        items.push({ label: 'Contents', sub: 'Jump to a heading', icon: 'list', fn: tocDialog });
+        items.push({ label: 'Find in this note', icon: 'search', fn: openFind });
+      }
     }
     items.push({ label: 'Rename', icon: 'edit', fn: async () => { const t = await askText({ title: 'Rename', value: n.title, placeholder: 'Name' }); if (t !== null) { n.title = t; touch(n, true); renderAll(); } } });
     if (isCourse) items.push({ label: 'Change colour', icon: 'palette', fn: () => colorDialog(n.id) });
@@ -1407,6 +1712,108 @@
     });
   }
 
+
+  // ------------------------------------------------------------------ flashcards (from KEY and DEF boxes)
+  const cardCache = new Map();
+  function cardsOf(n) {
+    if (!window.NBCards || !n || n.type !== 'note') return [];
+    const k = n.updatedAt + ':' + (n.body || '').length + ':' + (n.title || '');
+    let c = cardCache.get(n.id);
+    if (!c || c.k !== k) { c = { k, cards: window.NBCards.extract(n.body, { noteTitle: n.title }) }; cardCache.set(n.id, c); }
+    return c.cards;
+  }
+  // scope: { kind: 'note' | 'folder', id } or { kind: 'all' }
+  function scopeNotes(scope) {
+    if (scope.kind === 'note') { const n = node(scope.id); return n ? [n] : []; }
+    return descendants(scope.kind === 'folder' ? scope.id : null).filter((x) => x.type === 'note');
+  }
+  function deckCards(scope) {
+    const out = [];
+    for (const n of scopeNotes(scope)) cardsOf(n).forEach((c, k) => out.push(Object.assign({}, c, { id: n.id + '#' + k, noteId: n.id, noteTitle: n.title || 'Untitled' })));
+    out.forEach((c, i) => { c.ord = i; });
+    return out;
+  }
+  function deckStats(scope) {
+    let cards = 0; let notes = 0;
+    for (const n of scopeNotes(scope)) { const c = cardsOf(n).length; if (c) { cards += c; notes++; } }
+    return { cards, notes };
+  }
+  const plural = (n, w) => n + ' ' + w + (n === 1 ? '' : 's');
+
+  function flashcardsDialog(scope) {
+    const all = deckCards(scope);
+    if (!all.length) { toast('No KEY or DEF boxes here yet'); return; }
+    const title = scope.kind === 'all' ? 'Whole notebook' : ((node(scope.id) || {}).title || 'Untitled');
+    const ctx = Object.assign({}, mdCtx(), { inChat: true }); // inChat: tick boxes inside a card are shown, not editable
+    const multi = new Set(all.map((c) => c.noteId)).size > 1;
+    const st = { queue: [], known: 0, missed: new Set(), flipped: false, shuffle: scope.kind !== 'note', total: 0 };
+    const shuffled = (arr) => { const a = arr.slice(); for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+    const start = (cards) => { st.queue = st.shuffle ? shuffled(cards) : cards.slice().sort((a, b) => a.ord - b.ord); st.known = 0; st.missed = new Set(); st.flipped = false; st.total = cards.length; };
+    let box = null;
+
+    const draw = () => {
+      const host = box.querySelector('.fc');
+      const c = st.queue[0];
+      const pct = st.total ? Math.round((st.known / st.total) * 100) : 0;
+      const head = `<div class="fc-top"><h3>Flashcards</h3><button class="iconbtn ${st.shuffle ? 'on-tool' : ''}" data-fc="shuffle" aria-pressed="${st.shuffle}" aria-label="Shuffle" title="Shuffle">${icon('shuffle')}</button><button class="iconbtn" data-fc="close" aria-label="Close" title="Close">${icon('close')}</button></div>
+        <div class="fc-sub">${esc(title)} · ${plural(all.length, 'card')}${multi ? ' from ' + plural(new Set(all.map((x) => x.noteId)).size, 'note') : ''}</div>
+        <div class="fc-prog" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><i style="width:${pct}%"></i></div>`;
+      if (!c) {
+        const miss = st.missed.size;
+        host.innerHTML = `${head}<div class="fc-done"><div class="fc-big">All done!</div><p>You went through ${plural(st.total, 'card')}. ${miss ? plural(miss, 'card') + ' needed another look.' : 'You knew every one of them.'}</p>
+          <div class="fc-controls">${miss ? `<button class="btn" data-fc="missed">Practise the ${miss} I missed</button>` : ''}<button class="btn ${miss ? '' : 'primary'}" data-fc="restart">Go again</button><button class="btn" data-fc="close">Close</button></div></div>`;
+        return;
+      }
+      const front = MD.inline(c.front, ctx);
+      const where = pathOf(c.noteId).map((x) => x.title || 'Untitled').concat([c.noteTitle]).join(' › ');
+      const face = st.flipped
+        ? `<div class="fc-card ${c.type} back" data-fc="flip" role="button" tabindex="0" aria-label="Show the question again"><div class="fc-kicker">${esc(c.kicker)} · answer</div><div class="fc-q">${front}</div><div class="md fc-body">${MD.render(c.back, ctx)}</div><div class="fc-src">${esc(where)} · <a data-fc="open">Open note</a></div></div>`
+        : `<div class="fc-card ${c.type}" data-fc="flip" role="button" tabindex="0" aria-label="Show the answer"><div class="fc-kicker">${esc(c.kicker)}${multi ? ' · ' + esc(c.noteTitle) : ''}</div><div class="fc-front">${front}</div><div class="fc-hint">Tap to show the answer</div></div>`;
+      host.innerHTML = `${head}<div class="fc-meta"><span>Got it ${st.known} of ${st.total}</span><span>${st.queue.length} left</span></div>${face}
+        <div class="fc-controls">${st.flipped
+    ? `<button class="btn again" data-fc="again">${icon('refresh')} Again</button><button class="btn good" data-fc="good">${icon('check')} Got it</button>`
+    : '<button class="btn primary" data-fc="flip">Show answer</button>'}</div>
+        <div class="fc-keys">Space flips the card · ← again · → got it</div>`;
+      hydrateImages(host);
+    };
+    const act = (a) => {
+      const c = st.queue[0];
+      if (a === 'flip') { if (c) { st.flipped = !st.flipped; draw(); } }
+      else if (a === 'good' || a === 'again') {
+        if (!c || !st.flipped) return;
+        st.queue.shift();
+        if (a === 'good') st.known++; else { st.missed.add(c.id); st.queue.splice(Math.min(st.queue.length, 3), 0, c); } // a missed card comes back in a few cards
+        st.flipped = false; draw();
+      } else if (a === 'shuffle') {
+        st.shuffle = !st.shuffle;
+        st.queue = st.shuffle ? shuffled(st.queue) : st.queue.slice().sort((x, y) => x.ord - y.ord);
+        st.flipped = false; draw();
+      } else if (a === 'restart') { start(all); draw(); }
+      else if (a === 'missed') { start(all.filter((x) => st.missed.has(x.id))); draw(); }
+      else if (a === 'open') { const id = c && c.noteId; closeModal(); if (id) go('note', id); }
+      else if (a === 'close') closeModal();
+    };
+    const onKey = (e) => {
+      if (e.target.closest && e.target.closest('input, textarea, select')) return;
+      const k = e.key;
+      const c = st.queue[0];
+      if (!c) return;
+      if (k === ' ' || k === 'Enter' || k === 'ArrowUp' || k === 'ArrowDown') { e.preventDefault(); e.stopPropagation(); act('flip'); }
+      else if (k === 'ArrowLeft' || k === '1') { e.preventDefault(); act('again'); }
+      else if (k === 'ArrowRight' || k === '2') { e.preventDefault(); act('good'); }
+    };
+    openModal('<div class="fc"></div>', {
+      wide: true,
+      onClose: () => document.removeEventListener('keydown', onKey, true),
+      onMount: (el) => {
+        box = el;
+        start(all); draw();
+        el.addEventListener('click', (ev) => { const b = ev.target.closest('[data-fc]'); if (b) { ev.preventDefault(); act(b.dataset.fc); } });
+        document.addEventListener('keydown', onKey, true);
+      },
+    });
+  }
+
   // ------------------------------------------------------------------ settings
   function applySettings() {
     const r = document.documentElement;
@@ -1493,6 +1900,13 @@
       else if (act === 'chatNew') chatDialog({ mode: 'new', parent: a.dataset.parent || null });
       else if (act === 'star') toggleStar(S.route.id);
       else if (act === 'setEdit') { S.edit = a.dataset.mode; S.focusEditor = S.edit !== 'read'; renderView(); renderTopbar(); }
+      else if (act === 'toc') tocDialog();
+      else if (act === 'find') openFind();
+      else if (act === 'findNext') showHit(FIND.cur + 1);
+      else if (act === 'findPrev') showHit(FIND.cur - 1);
+      else if (act === 'findClose') closeFind();
+      else if (act === 'cards') flashcardsDialog({ kind: a.dataset.scope, id: a.dataset.id });
+      else if (act === 'dropRead') { e.stopPropagation(); delete READ.map[id]; saveReadMap(); renderView(); }
       return;
     }
     const tb = t.closest('[data-tb]');
@@ -1577,17 +1991,18 @@
   });
   document.addEventListener('keydown', (e) => {
     const mod = e.ctrlKey || e.metaKey;
-    if (e.key === 'Escape') { if (modalClose) closeModal(); else if (S.drawer) setDrawer(false); }
+    if (e.key === 'Escape') { if (modalClose) closeModal(); else if (FIND.open) closeFind(); else if (S.drawer) setDrawer(false); }
+    else if (e.key === '/' && !mod && !modalClose && !/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName) && S.route.kind === 'note' && S.edit === 'read' && $('#md')) { e.preventDefault(); openFind(); }
     else if (mod && e.key.toLowerCase() === 'k') { e.preventDefault(); searchDialog(); }
     else if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); persist(); sync(true); }
     else if (mod && e.target.id === 'ta' && e.key.toLowerCase() === 'b') { e.preventDefault(); toolbarAction('bold'); }
     else if (mod && e.target.id === 'ta' && e.key.toLowerCase() === 'i') { e.preventDefault(); toolbarAction('italic'); }
   });
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') persist();
+    if (document.visibilityState === 'hidden') { persist(); flushReading(); }
     else if (S.mode === 'cloud' && S.authed) scheduleSync(300);
   });
-  window.addEventListener('pagehide', persist);
+  window.addEventListener('pagehide', () => { persist(); flushReading(); });
   window.addEventListener('online', () => scheduleSync(300));
   window.addEventListener('offline', () => { if (S.mode === 'cloud') setSync('offline'); });
   setInterval(() => { if (document.visibilityState === 'visible' && S.mode === 'cloud' && S.authed) scheduleSync(100); }, 90000);
@@ -1630,6 +2045,7 @@
     if (S.route.kind !== 'home' && !node(S.route.id)) S.route = { kind: 'home', id: null };
     if (S.route.id) for (const a of pathOf(S.route.id)) S.expanded.add(a.id);
     renderAll();
+    beginRestore(); // reloading the page reopens the note at the same spot
 
     try {
       const res = await fetch('api/status', { credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(6000) });
@@ -1660,5 +2076,5 @@
   }
   boot();
 
-  window.__nb = { S, createNode, sync, MD }; // handy for debugging in the browser console
+  window.__nb = { S, createNode, sync, MD, READ }; // handy for debugging in the browser console
 })();

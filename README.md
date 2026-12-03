@@ -34,6 +34,17 @@ fat droplets called micelles.
 
 It handles two, three or more speakers, and pasted exports that use "You said:" and "Claude said:" labels.
 
+**Picks up where you stopped reading**
+- Reopen a note and it scrolls back to the spot you left, even after a reload. It waits for pictures to load first, so you do not land in the wrong place, and it survives a change of text size
+- The spot is saved on the device, separate from the note. Reading never changes a note's "recently edited" time and never triggers a sync (so it does not follow you from phone to laptop)
+- **Continue reading** on the home page lists notes you were midway through, with the percentage read. Finishing a note, or scrolling back to the top, clears it
+- A thin progress line under the top bar, a back-to-top button, a **Contents** list to jump to any heading, and **Find** inside the open note (press `/`)
+
+**Flashcards from KEY and DEF boxes**
+- `> [!DEF] Osmosis` makes a card with "Osmosis" on the front and the box text on the back. `> [!KEY] Why it matters` works the same way
+- A box with no real title borrows the heading above it (or, for an untitled DEF, a `**Term** - meaning` first line)
+- Start a deck from one note, a whole folder, or the whole notebook. Flip a card, then mark it **Got it** or **Again**; missed cards come back a few cards later, and you can practise just the ones you missed. Keyboard: Space flips, ← again, → got it
+
 **Made for revising on the move**
 - Works fully offline; edits sync when the connection returns
 - Installable on a phone home screen like a native app
@@ -82,7 +93,8 @@ There are no runtime dependencies and no npm packages in the app.
 
 ```
 public/      the app: index.html, style.css, app.js, md.js (renderer),
-             merge.js (sync rules), service worker, manifest, icons
+             flashcards.js (KEY/DEF card extractor), merge.js (sync rules),
+             service worker, manifest, icons
 functions/   the API: login, logout, sync, image, status
 lib/         shared server code: auth, validation
 test/        automated tests
@@ -90,7 +102,7 @@ test/        automated tests
 
 ## Testing
 
-Automated tests cover the Markdown renderer, the server-side validation, the merge rules (including conflicts and deletions), and the API handlers. Browser tests drive the real app through two simulated devices, including editing offline and syncing afterwards.
+Automated tests cover the Markdown renderer, the flashcard extractor, the server-side validation, the merge rules (including conflicts and deletions), and the API handlers. Browser tests drive the real app through two simulated devices, including editing offline and syncing afterwards.
 
 ## Deployment
 
@@ -99,7 +111,8 @@ The site deploys to Cloudflare Pages straight from this repository: `public/` is
 ## Roadmap
 
 - Export a topic to PDF for printing before exams
-- Flashcards generated from the **KEY** and **DEF** callouts in a note
+- Flashcards: remember which cards you knew between sessions, and optionally include **EXAM** and **MISTAKE** boxes
+- Sync reading position between devices (it is device-only today)
 - Optional multi-user mode, with each student getting their own private notebook
 
 ## Author
